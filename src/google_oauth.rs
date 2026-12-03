@@ -301,11 +301,9 @@ impl ValidUser {
         };
         let mut validation = Validation::new(Algorithm::HS256);
         validation.required_spec_claims.insert("jti".to_string());
-        let claims = match decode::<TokenClaims>(
-            &token,
-            &DecodingKey::from_secret(jwt_secret.as_ref()),
-            &validation,
-        ) {
+        let claims = match DecodingKey::from_secret(jwt_secret.as_ref())
+            .and_then(|key| decode::<TokenClaims>(&token, &key, &validation))
+        {
             Ok(data) => data.claims,
             Err(e) => {
                 log::warn!("invalid session token: {e}");

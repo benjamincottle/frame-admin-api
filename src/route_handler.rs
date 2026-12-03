@@ -297,11 +297,9 @@ fn handle_oauth_google(app_data: AppState, request: Request) {
         iat,
         jti: random_token(32),
     };
-    let token = match encode(
-        &JWTHeader::default(),
-        &claims,
-        &EncodingKey::from_secret(jwt_secret.as_ref()),
-    ) {
+    let token = match EncodingKey::from_secret(jwt_secret.as_ref())
+        .and_then(|key| encode(&JWTHeader::default(), &claims, &key))
+    {
         Ok(token) => token,
         Err(e) => {
             log::error!("(handle_oauth_google) could not encode session token: {e}");
