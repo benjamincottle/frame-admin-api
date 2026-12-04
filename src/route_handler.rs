@@ -6,7 +6,8 @@ use crate::{
     database::CONNECTION_POOL,
     google_oauth::{AuthGuard, ValidUser, request_token, revoke_token},
     gphotos_api::{MediaItem, MediaMetadata, PickedMediaItem, PickingSession, get_photo},
-    image_proc::{decode_image, encode_image},
+    heads::DETECTORS,
+    image_proc::{decode_image, dither, fit_image},
     model::{AppState, TokenClaims},
     session_mgr::{
         OAUTH_SESSION_TTL_SECS, SESSION_COOKIE, SESSION_MGR, revoke_token_id, secure_cookies,
@@ -19,6 +20,7 @@ use crate::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use image::imageops::FilterType;
 use jsonwebtoken::{EncodingKey, Header as JWTHeader, encode};
+use postgres::types::Json;
 use route_recognizer::{Params, Router};
 use sha2::{Digest, Sha256};
 use std::{
@@ -779,21 +781,22 @@ fn handle_manage(mut request: Request, auth_guard: AuthGuard<ValidUser>) {
                                                                 "(handle_manage) retrieving photo"
                                                             );
                                                             match get_photo(&media_item, Some(token.as_str()))
-                                                                .map(|data| {
-                                                                    log::info!("(handle_manage) encoding image");
-                                                                    encode_image(&data)
-                                                                })
-                                                                .and_then(|data| {
+                                                                .and_then(|photo| {
+                                                                    let fitted = fit_image(&photo);
+                                                                    // From the fitted size, so the flag always matches the data's length.
+                                                                    let portrait = fitted.width() < fitted.height();
+                                                                    let heads = DETECTORS.find_heads(&fitted);
+                                                                    log::info!("(handle_manage) found {} head(s); encoding image", heads.len());
+                                                                    let data = dither(&fitted);
                                                                     log::info!("(handle_manage) adding media item to db");
-                                                                    let portrait = media_item.mediaMetadata.width.parse::<i64>()?
-                                                                        < media_item.mediaMetadata.height.parse::<i64>()?;
                                                                     dbclient.execute(
-                                                                        "INSERT INTO album (item_id, ts, portrait, data) VALUES ($1, $2, $3, $4)",
+                                                                        "INSERT INTO album (item_id, ts, portrait, data, heads) VALUES ($1, $2, $3, $4, $5)",
                                                                         &[
                                                                             &media_item.id,
                                                                             &0_i64,
                                                                             &portrait,
                                                                             &data,
+                                                                            &Json(&heads),
                                                                         ],
                                                                     )?;
                                                                     Ok(())
