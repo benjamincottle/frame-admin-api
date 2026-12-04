@@ -2,6 +2,8 @@ mod config;
 mod database;
 mod google_oauth;
 mod gphotos_api;
+mod head_pose;
+mod heads;
 mod healthcheck;
 mod image_proc;
 mod model;
@@ -9,6 +11,7 @@ mod route_handler;
 mod session_mgr;
 mod task_mgr;
 mod template_mgr;
+mod yolo_pose;
 
 use crate::{
     database::CONNECTION_POOL,
@@ -51,6 +54,7 @@ fn main() {
     TEMPLATES.full_reload();
     TASK_BOARD.initialise();
     SESSION_MGR.initialise();
+    heads::DETECTORS.initialise();
     app_data.save("secrets/");
     // Bind address is configurable so the service can be pinned to localhost
     // when it sits behind a reverse proxy. Defaults to the previous behaviour.

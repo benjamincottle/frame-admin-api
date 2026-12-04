@@ -1,4 +1,4 @@
-use image::DynamicImage;
+use image::{DynamicImage, RgbImage};
 use std::{collections::HashMap, mem::replace};
 
 const EPD_WIDTH: u32 = 600;
@@ -38,31 +38,30 @@ fn add(colour: (f32, f32, f32), r: f32, g: f32, b: f32, k: f32) -> (f32, f32, f3
     )
 }
 
-pub fn encode_image(image: &DynamicImage) -> Vec<u8> {
+/// Crop and scale a photo to what the display shows: 600x448 for a landscape
+/// photo, 300x448 (half the display) for any other.
+pub fn fit_image(image: &DynamicImage) -> RgbImage {
+    let width = if image.width() > image.height() {
+        EPD_WIDTH
+    } else {
+        EPD_WIDTH / 2
+    };
+    image
+        .resize_to_fill(width, EPD_HEIGHT, image::imageops::FilterType::Lanczos3)
+        .to_rgb8()
+}
+
+/// Dither a fitted image (see `fit_image`) to the display palette, two pixels
+/// per byte.
+pub fn dither(image_buf: &RgbImage) -> Vec<u8> {
     let map: HashMap<(u8, u8, u8), u8> = PALETTE
         .iter()
         .enumerate()
         .map(|(i, &rgb)| (rgb, i as u8))
         .collect();
-    let (nwidth, nheight, w, h) = match image.width() > image.height() {
-        true => (
-            EPD_WIDTH,
-            EPD_HEIGHT,
-            EPD_WIDTH as usize,
-            EPD_HEIGHT as usize,
-        ),
-        false => (
-            (EPD_WIDTH / 2),
-            EPD_HEIGHT,
-            (EPD_WIDTH / 2) as usize,
-            EPD_HEIGHT as usize,
-        ),
-    };
+    let (w, h) = (image_buf.width() as usize, image_buf.height() as usize);
     let mut data: Vec<u8> = Vec::with_capacity(w * h / 2);
     let mut buf: Vec<(u8, u8, u8)> = Vec::with_capacity(2);
-    let image_buf = image
-        .resize_to_fill(nwidth, nheight, image::imageops::FilterType::Lanczos3)
-        .to_rgb8();
     let pixels = image_buf.as_flat_samples().to_vec().samples;
     let mut i = 0;
     let mut j = 1;

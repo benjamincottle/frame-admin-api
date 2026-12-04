@@ -16,6 +16,8 @@ WORKDIR /app
 COPY --from=builder /app/target/release/admin_api /app/admin_api
 COPY public/ /app/public/
 COPY templates/ /app/templates/
+# Head detection models for the December hats; see models/README.md.
+COPY models/ /app/models/
 # The app writes secrets/user_db.json, so this directory must be writable by the
 # unprivileged user. (In production mount a volume or tmpfs over it.)
 COPY --from=builder --chown=65532:65532 /app/secrets/ /app/secrets/

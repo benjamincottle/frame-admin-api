@@ -6,6 +6,7 @@ on:
     paths:
       - Dockerfile
       - src/**
+      - models/**
       - templates/**
       - public/**
       - Cargo.toml
