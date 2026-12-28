@@ -8,6 +8,7 @@ use crate::{
     gphotos_api::{MediaItem, MediaMetadata, PickedMediaItem, PickingSession, get_photo},
     heads::DETECTORS,
     image_proc::{decode_image, dither, fit_image},
+    listener,
     model::{AppState, TokenClaims},
     session_mgr::{
         OAUTH_SESSION_TTL_SECS, SESSION_COOKIE, SESSION_MGR, revoke_token_id, secure_cookies,
@@ -1564,9 +1565,7 @@ where
         response.status_code().0,
         response.data_length().unwrap_or(0),
     );
-    if let Err(e) = request.respond(response) {
-        log::error!("(dispatch_reponse) could not send response: {}", e);
-    }
+    listener::respond(request, response);
 }
 
 #[cfg(test)]
