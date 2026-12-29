@@ -1,4 +1,5 @@
 use crate::{
+    gphotos_api::agent,
     model::{AppState, TokenClaims, User},
     session_mgr::{cookie_value, is_token_revoked, token_cookie_name},
 };
@@ -84,7 +85,8 @@ pub fn request_token(
 
     // `send_form` percent-encodes every value, so a code or secret containing
     // reserved characters can neither break the request nor be misread.
-    let response = ureq::post(GOOGLE_TOKEN_URL)
+    let response = agent()
+        .post(GOOGLE_TOKEN_URL)
         .send_form([
             ("client_id", client_id.as_str()),
             ("client_secret", client_secret.as_str()),
@@ -204,7 +206,8 @@ pub fn refresh_token(app_data: &AppState, user: &User) -> Result<OAuthCreds, Box
         .refresh_token
         .to_owned()
         .ok_or_else(|| -> Box<dyn Error> { "no refresh token available for user".into() })?;
-    let response = ureq::post(GOOGLE_TOKEN_URL)
+    let response = agent()
+        .post(GOOGLE_TOKEN_URL)
         .send_form([
             ("client_id", client_id.as_str()),
             ("client_secret", client_secret.as_str()),
@@ -244,7 +247,10 @@ pub fn revoke_token(app_data: &AppState, user: &User) -> Result<(), Box<dyn Erro
         .refresh_token
         .as_deref()
         .unwrap_or(user.credentials.access_token.as_str());
-    if let Err(e) = ureq::post(GOOGLE_REVOKE_URL).send_form([("token", token)]) {
+    if let Err(e) = agent()
+        .post(GOOGLE_REVOKE_URL)
+        .send_form([("token", token)])
+    {
         log::warn!(
             "(revoke_token) Google rejected the revocation (clearing local credentials anyway): {e}"
         );
@@ -410,7 +416,7 @@ pub struct JWTParser {
 impl JWTParser {
     pub fn new(client_id: &str) -> Result<Self, Box<dyn Error>> {
         let oidc_config_url = "https://accounts.google.com/.well-known/openid-configuration";
-        let oidc_config_resp = ureq::get(oidc_config_url).call()?;
+        let oidc_config_resp = agent().get(oidc_config_url).call()?;
         let oidc_config: serde_json::Value = oidc_config_resp.into_body().read_json()?;
         let jwks_uri = oidc_config["jwks_uri"]
             .as_str()
@@ -480,7 +486,7 @@ impl GooglePublicKeyProvider {
     }
 
     pub fn reload(&mut self) -> Result<(), GoogleKeyProviderError> {
-        match ureq::get(&self.url).call() {
+        match agent().get(&self.url).call() {
             Ok(r) => {
                 let expiration_time = r
                     .headers()

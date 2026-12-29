@@ -5,8 +5,12 @@ use crate::gphotos_api::MediaItem;
 use std::{
     collections::{BTreeMap, VecDeque},
     ops::Deref,
-    sync::{Condvar, LazyLock, Mutex},
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, LazyLock, Mutex},
+    thread,
 };
+
+const MAX_TASK_THREADS: usize = 4;
 
 pub static TASK_BOARD: LazyLock<SharedTaskBoard> = LazyLock::new(|| {
     let task_board = TaskBoard {
@@ -137,36 +141,72 @@ pub struct Task {
     pub data: TaskData,
 }
 
-#[derive(Debug)]
-pub struct TaskQueue {
-    data: Mutex<VecDeque<Task>>,
-    cv: Condvar,
+/// Run every task on up to four threads, in the background.
+///
+/// `work` returns the reason a task failed. Whatever happens to it, a panic
+/// included, its task ends as completed or failed: the browser polls the board
+/// until no task is left unfinished, so one that never ends would keep it
+/// waiting for good.
+pub fn run_in_background<F>(tasks: Vec<Task>, work: F)
+where
+    F: Fn(TaskData) -> Result<(), String> + Send + Sync + 'static,
+{
+    let threads = tasks.len().min(MAX_TASK_THREADS);
+    let queue = Arc::new(Mutex::new(VecDeque::from(tasks)));
+    let work = Arc::new(work);
+    for _ in 0..threads {
+        let queue = queue.clone();
+        let work = work.clone();
+        thread::spawn(move || {
+            loop {
+                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                let Some(task) = next else { break };
+                TASK_BOARD.set_board_data(task.id, Status::InProgress);
+                let result = catch_unwind(AssertUnwindSafe(|| work(task.data)))
+                    .unwrap_or_else(|_| Err("panicked".to_string()));
+                TASK_BOARD.set_board_data(
+                    task.id,
+                    match result {
+                        Ok(()) => Status::Completed,
+                        Err(reason) => {
+                            log::error!("(task {}) {reason}", task.id);
+                            Status::Failed
+                        }
+                    },
+                );
+            }
+        });
+    }
 }
 
-impl TaskQueue {
-    pub fn new() -> Self {
-        Self {
-            data: Mutex::new(VecDeque::new()),
-            cv: Condvar::new(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn every_task_ends_even_when_the_work_panics() {
+        TASK_BOARD.reset();
+        let tasks = (0..20)
+            .map(|n| Task {
+                id: TASK_BOARD.add_task(Action::Add),
+                data: TaskData::String(n.to_string()),
+            })
+            .collect();
+        run_in_background(tasks, |data| match data {
+            TaskData::String(s) if s == "3" => panic!("bad photo"),
+            TaskData::String(s) if s == "5" => Err("no such photo".to_string()),
+            _ => Ok(()),
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = TASK_BOARD.board_status().unwrap();
+            if status.current_step == status.total_steps {
+                assert_eq!((status.total_steps, status.failed_count), (60, 2));
+                return;
+            }
+            assert!(Instant::now() < deadline, "unfinished tasks: {status:?}");
+            thread::sleep(Duration::from_millis(5));
         }
-    }
-
-    pub fn push(&self, task: Task) {
-        let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        data.push_back(task);
-        self.cv.notify_one();
-    }
-
-    pub fn pop(&self) -> Task {
-        let mut data = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        while data.is_empty() {
-            data = self.cv.wait(data).unwrap();
-        }
-        data.pop_front().unwrap()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        let data = self.data.lock().unwrap_or_else(|e| e.into_inner());
-        data.is_empty()
     }
 }

@@ -13,7 +13,7 @@ use crate::{
         OAUTH_SESSION_TTL_SECS, SESSION_COOKIE, SESSION_MGR, revoke_token_id, secure_cookies,
         token_cookie_name,
     },
-    task_mgr::{Action, Status, TASK_BOARD, Task, TaskData, TaskQueue},
+    task_mgr::{Action, TASK_BOARD, Task, TaskData, run_in_background},
     template_mgr::TEMPLATES,
 };
 
@@ -24,14 +24,12 @@ use postgres::types::Json;
 use route_recognizer::{Params, Router};
 use sha2::{Digest, Sha256};
 use std::{
-    cmp::min,
     collections::{HashMap, HashSet},
     fs::File,
     io::Read,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     str::FromStr,
-    sync::{Arc, OnceLock},
-    thread,
+    sync::OnceLock,
 };
 use tera::Context;
 use tiny_http::{Header, Request, Response};
@@ -416,6 +414,40 @@ fn is_valid_picker_session_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'))
 }
 
+fn delete_photo(data: TaskData) -> Result<(), String> {
+    let TaskData::String(item_id) = data else {
+        return Err("unexpected task data in delete flow".to_string());
+    };
+    let mut dbclient = CONNECTION_POOL.get_client().map_err(|e| e.to_string())?;
+    dbclient
+        .execute("DELETE FROM album WHERE item_id = $1", &[&item_id])
+        .map(|_| ())
+        .map_err(|e| format!("db delete error for {}: {e:?}", sanitise_log(&item_id)))
+}
+
+/// Download a picked photo, prepare it for the frame and add it to the album.
+fn add_photo(data: TaskData) -> Result<(), String> {
+    let TaskData::MediaItemWithToken(media_item, token) = data else {
+        return Err("unexpected task data in sync flow".to_string());
+    };
+    let failed = |e: &dyn std::fmt::Debug| format!("could not add {}: {e:?}", media_item.id);
+    let photo = get_photo(&media_item, Some(token.as_str())).map_err(|e| failed(&e))?;
+    let fitted = fit_image(&photo);
+    // From the fitted size, so the flag always matches the data's length.
+    let portrait = fitted.width() < fitted.height();
+    let heads = DETECTORS.find_heads(&fitted);
+    log::info!("(add_photo) found {} head(s); encoding image", heads.len());
+    let data = dither(&fitted);
+    let mut dbclient = CONNECTION_POOL.get_client().map_err(|e| failed(&e))?;
+    dbclient
+        .execute(
+            "INSERT INTO album (item_id, ts, portrait, data, heads) VALUES ($1, $2, $3, $4, $5)",
+            &[&media_item.id, &0_i64, &portrait, &data, &Json(&heads)],
+        )
+        .map(|_| ())
+        .map_err(|e| failed(&e))
+}
+
 fn handle_manage(mut request: Request, auth_guard: AuthGuard<ValidUser>) {
     let manage_action = header_value(&request, "manage-action").map(str::to_owned);
     let picker_session = header_value(&request, "picker-session").map(str::to_owned);
@@ -483,71 +515,16 @@ fn handle_manage(mut request: Request, auth_guard: AuthGuard<ValidUser>) {
                 }
 
                 TASK_BOARD.reset();
-                let queue = Arc::new(TaskQueue::new());
-                let mut task_count = 0;
-                for id in ids.drain() {
-                    queue.push(Task {
+                let tasks: Vec<Task> = ids
+                    .drain()
+                    .map(|id| Task {
                         id: TASK_BOARD.add_task(Action::Remove),
                         data: TaskData::String(id),
-                    });
-                    task_count += 1;
-                }
-
-                let threads = min(task_count, 4);
-                for _ in 0..threads {
-                    let queue = queue.clone();
-                    thread::spawn(move || {
-                        loop {
-                            if queue.is_empty() {
-                                log::info!("(handle_manage) delete queue is empty, nothing to do");
-                                break;
-                            }
-                            let task = queue.pop();
-                            TASK_BOARD.set_board_data(task.id, Status::InProgress);
-                            let mut dbclient = match CONNECTION_POOL.get_client() {
-                                Ok(dbclient) => dbclient,
-                                Err(err) => {
-                                    log::error!("(handle_manage) delete: {err}");
-                                    TASK_BOARD.set_board_data(task.id, Status::Failed);
-                                    continue;
-                                }
-                            };
-                            let mut success = true;
-                            match task.data {
-                                TaskData::String(item_id) => {
-                                    if let Err(err) = dbclient.execute(
-                                        "DELETE FROM album WHERE item_id = $1",
-                                        &[&item_id],
-                                    ) {
-                                        log::error!(
-                                            "(handle_manage) db delete error for {}: {:?}",
-                                            sanitise_log(&item_id),
-                                            err
-                                        );
-                                        TASK_BOARD.set_board_data(task.id, Status::Failed);
-                                        success = false;
-                                    }
-                                }
-                                _ => {
-                                    log::error!(
-                                        "(handle_manage) unexpected task data in delete flow"
-                                    );
-                                    TASK_BOARD.set_board_data(task.id, Status::Failed);
-                                    success = false;
-                                }
-                            }
-                            CONNECTION_POOL.release_client(dbclient);
-                            if success {
-                                TASK_BOARD.set_board_data(task.id, Status::Completed);
-                            }
-                        }
-                    });
-                }
-                log::info!(
-                    "(handle_manage) dispatched {} delete thread(s) for {} items",
-                    threads,
-                    task_count
-                );
+                    })
+                    .collect();
+                let task_count = tasks.len();
+                run_in_background(tasks, delete_photo);
+                log::info!("(handle_manage) deleting {task_count} item(s)");
                 let body = match serde_json::to_string(&serde_json::json!({ "queued": task_count }))
                 {
                     Ok(b) => b,
@@ -716,134 +693,29 @@ fn handle_manage(mut request: Request, auth_guard: AuthGuard<ValidUser>) {
                                     );
                                 } else {
                                     TASK_BOARD.reset();
-                                    let queue = Arc::new(TaskQueue::new());
-                                    let mut task_count = 0;
-                                    for media_item_id in new_ids.iter() {
-                                        if let Some(picked_item) = picked_map.get(media_item_id) {
-                                            let media_item = picked_to_media_item(picked_item);
-                                            queue.push(Task {
-                                                id: TASK_BOARD.add_task(Action::Add),
-                                                data: TaskData::MediaItemWithToken(
-                                                    media_item,
-                                                    access_token.clone(),
-                                                ),
-                                            });
-                                            task_count += 1;
-                                        } else {
-                                            log::warn!(
-                                                "(handle_manage) picked item {} not found in map after filtering",
-                                                media_item_id
-                                            );
-                                        }
-                                    }
-                                    if task_count == 0 {
-                                        log::info!(
-                                            "No tasks enqueued after filtering picked items for session {}",
-                                            session_id
-                                        );
-                                    } else {
-                                        let threads = min(task_count, 4);
-                                        for _ in 0..threads {
-                                            let queue = queue.clone();
-                                            thread::spawn(move || {
-                                                loop {
-                                                    if queue.is_empty() {
-                                                        log::info!(
-                                                            "(handle_manage) queue is empty, nothing to do"
-                                                        );
-                                                        break;
-                                                    }
-                                                    let task = queue.pop();
-                                                    TASK_BOARD.set_board_data(
-                                                        task.id,
-                                                        Status::InProgress,
-                                                    );
-                                                    let mut dbclient = match CONNECTION_POOL
-                                                        .get_client()
-                                                    {
-                                                        Ok(dbclient) => dbclient,
-                                                        Err(err) => {
-                                                            log::error!("(handle_manage): {err}");
-                                                            TASK_BOARD.set_board_data(
-                                                                task.id,
-                                                                Status::Failed,
-                                                            );
-                                                            continue;
-                                                        }
-                                                    };
-                                                    let mut success = true;
-                                                    match task.data {
-                                                        TaskData::MediaItemWithToken(
-                                                            media_item,
-                                                            token,
-                                                        ) => {
-                                                            log::info!(
-                                                                "(handle_manage) retrieving photo"
-                                                            );
-                                                            match get_photo(&media_item, Some(token.as_str()))
-                                                                .and_then(|photo| {
-                                                                    let fitted = fit_image(&photo);
-                                                                    // From the fitted size, so the flag always matches the data's length.
-                                                                    let portrait = fitted.width() < fitted.height();
-                                                                    let heads = DETECTORS.find_heads(&fitted);
-                                                                    log::info!("(handle_manage) found {} head(s); encoding image", heads.len());
-                                                                    let data = dither(&fitted);
-                                                                    log::info!("(handle_manage) adding media item to db");
-                                                                    dbclient.execute(
-                                                                        "INSERT INTO album (item_id, ts, portrait, data, heads) VALUES ($1, $2, $3, $4, $5)",
-                                                                        &[
-                                                                            &media_item.id,
-                                                                            &0_i64,
-                                                                            &portrait,
-                                                                            &data,
-                                                                            &Json(&heads),
-                                                                        ],
-                                                                    )?;
-                                                                    Ok(())
-                                                                }) {
-                                                                Ok(_) => {}
-                                                                Err(err) => {
-                                                                    log::error!(
-                                                                        "(handle_manage) db insert error for {}: {:?}",
-                                                                        media_item.id,
-                                                                        err
-                                                                    );
-                                                                    TASK_BOARD.set_board_data(task.id, Status::Failed);
-                                                                    success = false;
-                                                                }
-                                                            };
-                                                        }
-                                                        TaskData::String(_) => {
-                                                            log::error!(
-                                                                "(handle_manage) unexpected remove task in manage flow"
-                                                            );
-                                                            TASK_BOARD.set_board_data(
-                                                                task.id,
-                                                                Status::Failed,
-                                                            );
-                                                            success = false;
-                                                        }
-                                                    }
-                                                    CONNECTION_POOL.release_client(dbclient);
-                                                    if success {
-                                                        TASK_BOARD.set_board_data(
-                                                            task.id,
-                                                            Status::Completed,
-                                                        );
-                                                    }
-                                                }
-                                            });
-                                        }
-                                        log::info!(
-                                            "(handle_manage) dispatched {} sync thread(s) for {} new items",
-                                            threads,
-                                            task_count
-                                        );
-                                    }
+                                    let tasks: Vec<Task> = new_ids
+                                        .iter()
+                                        .filter_map(|id| picked_map.get(id))
+                                        .map(|picked| Task {
+                                            id: TASK_BOARD.add_task(Action::Add),
+                                            data: TaskData::MediaItemWithToken(
+                                                picked_to_media_item(picked),
+                                                access_token.clone(),
+                                            ),
+                                        })
+                                        .collect();
+                                    log::info!(
+                                        "(handle_manage) syncing {} new item(s)",
+                                        tasks.len()
+                                    );
+                                    run_in_background(tasks, add_photo);
                                 }
                             }
                         } else {
-                            log::error!("Error listing picked media items: {:?}", list.err());
+                            // Keep the session, so the choice isn't lost: the
+                            // next poll lists it again.
+                            respond_json(request, list);
+                            return;
                         }
 
                         log::info!("Media items set, deleting picking session {}", session_id);
