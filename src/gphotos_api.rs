@@ -5,7 +5,24 @@ use core::str;
 use image::DynamicImage;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::io::Read;
+use std::{io::Read, sync::LazyLock, time::Duration};
+
+/// Longest a whole call to Google may take. ureq waits for ever by default,
+/// and four calls that hang would hold every worker thread.
+const GOOGLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The HTTP client for every call to Google.
+pub fn agent() -> &'static ureq::Agent {
+    static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| agent_with_timeout(GOOGLE_TIMEOUT));
+    &AGENT
+}
+
+fn agent_with_timeout(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .build()
+        .into()
+}
 
 #[derive(Deserialize, Serialize, Eq, Hash, PartialEq, Debug, Clone)]
 pub struct MediaMetadata {
@@ -73,6 +90,8 @@ pub struct PickedMediaItem {
 
 #[derive(Deserialize, Serialize, Debug)]
 pub struct PickedMediaItemList {
+    // Google leaves empty fields out of its JSON.
+    #[serde(default)]
     mediaItems: Vec<PickedMediaItem>,
     nextPageToken: Option<String>,
 }
@@ -100,7 +119,8 @@ pub struct PickingSession {
 
 impl PickingSession {
     pub fn create(access_token: &str) -> Result<PickingSession, Box<dyn std::error::Error>> {
-        let response = ureq::post("https://photospicker.googleapis.com/v1/sessions")
+        let response = agent()
+            .post("https://photospicker.googleapis.com/v1/sessions")
             .header("Authorization", format!("Bearer {}", access_token).as_str())
             .header("Content-Type", "application/json")
             .send_json(json!({}))?;
@@ -111,16 +131,17 @@ impl PickingSession {
         access_token: &str,
         session_id: &str,
     ) -> Result<PickingSession, Box<dyn std::error::Error>> {
-        let response = ureq::get(
-            format!(
-                "https://photospicker.googleapis.com/v1/sessions/{}",
-                session_id
+        let response = agent()
+            .get(
+                format!(
+                    "https://photospicker.googleapis.com/v1/sessions/{}",
+                    session_id
+                )
+                .as_str(),
             )
-            .as_str(),
-        )
-        .header("Authorization", format!("Bearer {}", access_token).as_str())
-        .header("Content-Type", "application/json")
-        .call()?;
+            .header("Authorization", format!("Bearer {}", access_token).as_str())
+            .header("Content-Type", "application/json")
+            .call()?;
         Ok(response.into_body().read_json()?)
     }
 
@@ -135,14 +156,14 @@ impl PickingSession {
             if !page_token.is_empty() {
                 query.push(("pageToken", page_token.as_str()));
             }
-            let response: PickedMediaItemList =
-                ureq::get("https://photospicker.googleapis.com/v1/mediaItems")
-                    .header("Authorization", format!("Bearer {}", access_token).as_str())
-                    .header("Content-Type", "application/json")
-                    .query_pairs(query)
-                    .call()?
-                    .into_body()
-                    .read_json()?;
+            let response: PickedMediaItemList = agent()
+                .get("https://photospicker.googleapis.com/v1/mediaItems")
+                .header("Authorization", format!("Bearer {}", access_token).as_str())
+                .header("Content-Type", "application/json")
+                .query_pairs(query)
+                .call()?
+                .into_body()
+                .read_json()?;
             for picked_media_item in response.mediaItems {
                 match picked_media_item.type_ {
                     Type::PHOTO => {
@@ -163,16 +184,17 @@ impl PickingSession {
         access_token: &str,
         session_id: &str,
     ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-        let response = ureq::delete(
-            format!(
-                "https://photospicker.googleapis.com/v1/sessions/{}",
-                session_id
+        let response = agent()
+            .delete(
+                format!(
+                    "https://photospicker.googleapis.com/v1/sessions/{}",
+                    session_id
+                )
+                .as_str(),
             )
-            .as_str(),
-        )
-        .header("Authorization", format!("Bearer {}", access_token).as_str())
-        .header("Content-Type", "application/json")
-        .call()?;
+            .header("Authorization", format!("Bearer {}", access_token).as_str())
+            .header("Content-Type", "application/json")
+            .call()?;
         Ok(response.into_body().read_json()?)
     }
 }
@@ -189,7 +211,7 @@ fn download_image(
     path: &str,
     access_token: Option<&str>,
 ) -> Result<DynamicImage, Box<dyn std::error::Error>> {
-    let mut request = ureq::get(path);
+    let mut request = agent().get(path);
     if let Some(token) = access_token {
         request = request.header("Authorization", format!("Bearer {}", token).as_str());
     }
@@ -228,4 +250,36 @@ pub fn get_photo(
     let height = media_item.mediaMetadata.height.parse::<i64>()?;
     let path = build_download_path(&media_item.baseUrl, width, height);
     download_image(&path, access_token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::TcpListener, time::Instant};
+
+    #[test]
+    fn a_google_call_that_hangs_is_given_up() {
+        assert_eq!(
+            agent().config().timeouts().global,
+            Some(GOOGLE_TIMEOUT),
+            "the shared client has no time limit"
+        );
+        // Accepts the connection (the backlog does) and never answers.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", silent.local_addr().unwrap());
+        let started = Instant::now();
+        assert!(
+            agent_with_timeout(Duration::from_millis(200))
+                .get(&url)
+                .call()
+                .is_err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn an_empty_page_of_picked_items_parses() {
+        let page: PickedMediaItemList = serde_json::from_str("{}").unwrap();
+        assert!(page.mediaItems.is_empty());
+    }
 }
