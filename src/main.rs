@@ -6,6 +6,7 @@ mod head_pose;
 mod heads;
 mod healthcheck;
 mod image_proc;
+mod listener;
 mod model;
 mod route_handler;
 mod session_mgr;
@@ -66,19 +67,14 @@ fn main() {
         "🚀 server started successfully, listening on {}",
         server.server_addr()
     );
+    let probe_addr = server.server_addr().to_ip().map(healthcheck::probe_target);
     let server = Arc::new(server);
     for _ in 0..4 {
         let server = server.clone();
         let app_data = app_data.clone();
         thread::spawn(move || {
             loop {
-                let request = match server.recv() {
-                    Ok(r) => r,
-                    Err(e) => {
-                        log::error!("could not receive request: {}", e);
-                        continue;
-                    }
-                };
+                let request = listener::next_request(&server);
                 let method = request.method().as_str();
                 if method == "OPTIONS" {
                     serve_options(request);
@@ -107,7 +103,10 @@ fn main() {
             }
         });
     }
-    loop {
-        thread::park();
+    match probe_addr {
+        Some(addr) => listener::watchdog(addr),
+        None => loop {
+            thread::park();
+        },
     }
 }

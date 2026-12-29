@@ -3,7 +3,11 @@ use std::{
     collections::VecDeque,
     ops::{Deref, DerefMut},
     sync::{LazyLock, Mutex, MutexGuard},
+    time::Duration,
 };
+
+/// How long a pooled connection may take to prove it still works.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub static CONNECTION_POOL: LazyLock<ConnectionPool> = LazyLock::new(|| {
     log::info!("empty pool created");
@@ -107,6 +111,15 @@ impl ConnectionPool {
                 None => (None, pool.database_url.clone()),
             }
         };
+        // After a Postgres restart the pool is full of connections that only
+        // turn out to be dead when they are used, so check before handing out.
+        let client = client.and_then(|mut client| match client.is_valid(CHECK_TIMEOUT) {
+            Ok(()) => Some(client),
+            Err(e) => {
+                log::warn!("(pool) replacing a dead connection: {e}");
+                None
+            }
+        });
         let client = match client {
             Some(client) => client,
             None => {

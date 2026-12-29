@@ -44,7 +44,7 @@ pub fn is_self_probe(request: &Request) -> bool {
 
 /// Where to connect to reach a listener bound at `addr`: an unspecified bind
 /// address (0.0.0.0 or ::) is reached through loopback.
-fn probe_target(addr: SocketAddr) -> SocketAddr {
+pub fn probe_target(addr: SocketAddr) -> SocketAddr {
     match addr.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => {
             SocketAddr::new(IpAddr::V4([127, 0, 0, 1].into()), addr.port())
@@ -57,7 +57,7 @@ fn probe_target(addr: SocketAddr) -> SocketAddr {
 }
 
 /// Send an OPTIONS request to the listener and expect a 204.
-fn probe(addr: SocketAddr) -> Result<(), String> {
+pub fn probe(addr: SocketAddr) -> Result<(), String> {
     let mut stream = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT)
         .map_err(|e| format!("connect to {addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
